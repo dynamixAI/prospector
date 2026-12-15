@@ -1,0 +1,37 @@
+name: Prospect
+on:
+  workflow_dispatch:
+    inputs:
+      area:
+        description: "City, State (e.g. Richmond, VA)"
+        required: true
+      trade:
+        description: "Business type (e.g. plumber)"
+        required: true
+      country:
+        description: "Country code (default US)"
+        required: false
+        default: "US"
+  repository_dispatch:
+    types: [prospect]
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps
+        run: pip install -r requirements.txt
+      - name: Run prospector
+        env:
+          PLACES_KEY: ${{ secrets.PLACES_KEY }}
+          GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
+          SHEET_ID: ${{ secrets.SHEET_ID }}
+          GCP_SA_JSON: ${{ secrets.GCP_SA_JSON }}
+        run: |
+          AREA="${{ github.event.inputs.area || github.event.client_payload.area }}"
+          TRADE="${{ github.event.inputs.trade || github.event.client_payload.trade }}"
+          COUNTRY="${{ github.event.inputs.country || github.event.client_payload.country || 'US' }}"
+          python prospector.py "$AREA" "$TRADE" "$COUNTRY"
