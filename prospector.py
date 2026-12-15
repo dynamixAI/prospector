@@ -50,7 +50,8 @@ SA_JSON = os.environ.get("GCP_SA_JSON", "")
 # columns in the sheet, in order - the script fills these
 COLUMNS = ["Lead ID", "Business", "Trade", "City/State", "Lead type", "Website",
            "Phone", "Email", "Facebook", "Contact route", "Problem(s)", "Status",
-           "Date contacted", "Follow-ups", "Next follow-up", "Next action", "Notes"]
+           "Date contacted", "Follow-ups", "Next follow-up", "Next action", "Notes",
+           "Checked"]
 
 # the Places fields we ask for (keeps the call cheap)
 FIELD_MASK = ",".join([
@@ -384,6 +385,7 @@ def grade(place, trade, area, ai_budget):
         "Next follow-up": "",
         "Next action": nxt,
         "Notes": notes,
+        "Checked": "",
     }
 
 
