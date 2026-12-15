@@ -268,6 +268,19 @@ def sheet_service():
     return build("sheets", "v4", credentials=creds)
 
 
+def write_status(svc, text):
+    # leave a one-line "last run" note the Sheet panel reads to show "Done"
+    try:
+        svc.spreadsheets().values().update(
+            spreadsheetId=SHEET_ID,
+            range="'Settings'!E2",
+            valueInputOption="USER_ENTERED",
+            body={"values": [[text]]},
+        ).execute()
+    except Exception:
+        pass
+
+
 def existing_keys(svc):
     # read current rows across all pipeline tabs so we don't add duplicates.
     # columns now: A Lead ID, B Business, ... G Phone
@@ -424,6 +437,8 @@ def main():
 
     if not rows:
         print("Nothing new to add. (skipped %d chains)" % skipped_chains)
+        stamp = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
+        write_status(svc, "%s in %s: 0 new (%s)" % (trade, area, stamp))
         return
 
     svc.spreadsheets().values().append(
@@ -443,6 +458,12 @@ def main():
     for k, v in sorted(tally.items()):
         print("  %-22s %d" % (k, v))
     print("AI calls used:", MAX_AI_CALLS - ai_budget[0])
+
+    # tell the Sheet panel we're done
+    stamp = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
+    qualified = sum(1 for r in rows if r[COLUMNS.index("Status")] == "Qualified")
+    write_status(svc, "%s in %s: %d added, %d qualified (%s)"
+                 % (trade, area, len(rows), qualified, stamp))
 
 
 if __name__ == "__main__":
