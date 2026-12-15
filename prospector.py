@@ -11,6 +11,7 @@ import os
 import re
 import json
 import time
+import hashlib
 
 import requests
 from google.oauth2.service_account import Credentials
@@ -35,18 +36,21 @@ PLACES_KEY = setting("PLACES_KEY", "places_api_key", "")
 GEMINI_KEY = setting("GEMINI_KEY", "gemini_api_key", "")
 MODEL_CLASSIFY = setting("GEMINI_MODEL_CLASSIFY", "gemini_model_classify", "gemini-3.5-flash-lite")
 SHEET_ID = setting("SHEET_ID", "sheet_id", "")
-TAB = setting("SHEET_TAB", "tab_name", "Pipeline")
+TAB = setting("SHEET_TAB", "tab_name", "To Contact")   # new leads land here
 MAX_AI_CALLS = int(setting("MAX_AI_CALLS", "max_ai_calls", 40))
 AI_DELAY = float(setting("AI_DELAY", "ai_delay_seconds", 2))
+
+# don't re-add a lead that's already anywhere in the pipeline
+DEDUPE_TABS = ["To Contact", "Follow-up", "Done"]
 
 # service account: full JSON in an env var (GitHub Secret) wins; else the file (local)
 SA_FILE = os.path.join(HERE, CFG.get("service_account_file", "service-account.json"))
 SA_JSON = os.environ.get("GCP_SA_JSON", "")
 
 # columns in the sheet, in order - the script fills these
-COLUMNS = ["Business", "Trade", "City/State", "Lead type", "Website", "Phone",
-           "Email", "Facebook", "Contact route", "Problem(s)", "Status",
-           "Date contacted", "Next action", "Notes"]
+COLUMNS = ["Lead ID", "Business", "Trade", "City/State", "Lead type", "Website",
+           "Phone", "Email", "Facebook", "Contact route", "Problem(s)", "Status",
+           "Date contacted", "Follow-ups", "Next follow-up", "Next action", "Notes"]
 
 # the Places fields we ask for (keeps the call cheap)
 FIELD_MASK = ",".join([
@@ -134,6 +138,13 @@ def find_email(html):
 def is_chain_name(name):
     low = name.lower()
     return any(c in low for c in CHAINS)
+
+
+def lead_id(name, phone):
+    # stable id from business + phone - same lead always gets the same id.
+    # matches the Apps Script leadId() so both sides agree.
+    key = (str(name) + "|" + str(phone)).lower()
+    return "L" + hashlib.md5(key.encode("utf-8")).hexdigest()[:8]
 
 
 def fetch_site(website):
@@ -258,15 +269,20 @@ def sheet_service():
 
 
 def existing_keys(svc):
-    # read current rows so we don't add duplicates (match on name + phone)
-    res = svc.spreadsheets().values().get(
-        spreadsheetId=SHEET_ID, range=TAB + "!A2:F").execute()
+    # read current rows across all pipeline tabs so we don't add duplicates.
+    # columns now: A Lead ID, B Business, ... G Phone
     keys = set()
-    for row in res.get("values", []):
-        name = row[0].strip().lower() if len(row) > 0 else ""
-        phone = row[5].strip() if len(row) > 5 else ""
-        if name:
-            keys.add((name, re.sub(r"\D", "", phone)))
+    for tab in DEDUPE_TABS:
+        try:
+            res = svc.spreadsheets().values().get(
+                spreadsheetId=SHEET_ID, range="'%s'!A2:G" % tab).execute()
+        except Exception:
+            continue  # tab may not exist yet - skip it
+        for row in res.get("values", []):
+            name = row[1].strip().lower() if len(row) > 1 else ""
+            phone = row[6].strip() if len(row) > 6 else ""
+            if name:
+                keys.add((name, re.sub(r"\D", "", phone)))
     return keys
 
 
@@ -338,6 +354,7 @@ def grade(place, trade, area, ai_budget):
         nxt = "Review site"
 
     return {
+        "Lead ID": lead_id(name, phone),
         "Business": name,
         "Trade": trade,
         "City/State": area,
@@ -350,6 +367,8 @@ def grade(place, trade, area, ai_budget):
         "Problem(s)": problem,
         "Status": status,
         "Date contacted": "",
+        "Follow-ups": 0,
+        "Next follow-up": "",
         "Next action": nxt,
         "Notes": notes,
     }
@@ -409,7 +428,7 @@ def main():
 
     svc.spreadsheets().values().append(
         spreadsheetId=SHEET_ID,
-        range=TAB + "!A1",
+        range="'%s'!A1" % TAB,
         valueInputOption="USER_ENTERED",
         insertDataOption="INSERT_ROWS",
         body={"values": rows},
