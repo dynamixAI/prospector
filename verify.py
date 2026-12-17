@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-# DynamixAI vision verifier
+# DynamixAI vision verifier (Claude)
 # Re-checks leads that have a working site by actually LOOKING at a screenshot
-# (Gemini vision), so "dated" stops being a text-only guess. Updates the row in
+# (Claude vision), so "dated" stops being a text-only guess. Updates the row in
 # the pipeline Sheet and stamps "Checked" so re-runs resume where they left off.
-# Run (locally):  python3 verify.py
-# In GitHub it runs the same way, keys coming from Secrets.
+# Run:  python3 verify.py
 
 import os
 import re
@@ -29,20 +28,26 @@ def setting(env_name, cfg_key, default=None):
     return os.environ.get(env_name) or CFG.get(cfg_key, default)
 
 
-GEMINI_KEY = setting("GEMINI_KEY", "gemini_api_key", "")
-MODEL_VISION = setting("GEMINI_MODEL_VISION", "gemini_model_vision", "gemini-flash-latest")
+ANTHROPIC_KEY = setting("ANTHROPIC_KEY", "anthropic_key", "")
+MODEL = setting("ANTHROPIC_MODEL", "anthropic_model", "claude-haiku-5-5")
 SHEET_ID = setting("SHEET_ID", "sheet_id", "")
 TAB = setting("SHEET_TAB", "tab_name", "To Contact")
 MAX_VERIFY = int(setting("MAX_VERIFY", "max_verify", 30))
 SA_FILE = os.path.join(HERE, CFG.get("service_account_file", "service-account.json"))
 SA_JSON = os.environ.get("GCP_SA_JSON", "")
 
+AN_URL = "https://api.anthropic.com/v1/messages"
+AN_HEADERS = {
+    "x-api-key": ANTHROPIC_KEY,
+    "anthropic-version": "2023-06-01",
+    "content-type": "application/json",
+}
+
 # lead types whose "dated" call came from text only and needs a real look.
 # No site / Broken / Insecure are code-verified, so they are left alone.
 SUSPECT = {"Rebuild", "Refresh", "Has site - review", "Dated (rebuild)",
            "Modern (low priority)", "Review", "Review (AI skipped)",
            "Check - maybe blocked"}
-# statuses already actioned - never touch these
 SKIP_STATUS = {"Sent", "Drafted", "Replied", "Won", "Dead"}
 
 
@@ -72,10 +77,25 @@ def write_status(svc, text):
         pass
 
 
+def parse_json(txt):
+    txt = txt.strip()
+    if txt.startswith("```"):
+        txt = txt.strip("`")
+        txt = re.sub(r"^json", "", txt).strip()
+    try:
+        return json.loads(txt)
+    except Exception:
+        m = re.search(r"\{.*\}", txt, re.S)
+        if m:
+            try:
+                return json.loads(m.group(0))
+            except Exception:
+                return None
+    return None
+
+
 def vision_judge(png_bytes):
-    # send the screenshot to a Gemini vision model; return {dated, problem} or None
-    url = ("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s"
-           % (MODEL_VISION, GEMINI_KEY))
+    # send the screenshot to Claude; return {dated, problem} or None
     prompt = (
         "You are looking at a screenshot of a local small-business website, judging it "
         "as a lead for a freelance web designer who only rebuilds GENUINELY outdated sites.\n"
@@ -89,30 +109,27 @@ def vision_judge(png_bytes):
         'Reply with JSON only: {"dated": true or false, "problem": "one short plain sentence '
         'on the main website problem if dated, otherwise an empty string"}.'
     )
-    body = {
-        "contents": [{"parts": [
-            {"text": prompt},
-            {"inline_data": {"mime_type": "image/png",
-                             "data": base64.b64encode(png_bytes).decode()}},
-        ]}],
-        "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
-    }
-    for attempt in range(3):
+    content = [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                     "data": base64.b64encode(png_bytes).decode()}},
+        {"type": "text", "text": prompt},
+    ]
+    body = {"model": MODEL, "max_tokens": 300, "messages": [{"role": "user", "content": content}]}
+    for attempt in range(4):
         try:
-            r = requests.post(url, json=body, timeout=60)
+            r = requests.post(AN_URL, headers=AN_HEADERS, json=body, timeout=60)
         except Exception:
-            time.sleep(4)
+            time.sleep(3)
             continue
         if r.status_code == 200:
             try:
-                txt = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-                return json.loads(txt.strip().strip("`"))
+                return parse_json(r.json()["content"][0]["text"])
             except Exception:
                 return None
-        if r.status_code in (429, 503):
-            time.sleep(5 * (attempt + 1))
+        if r.status_code in (429, 500, 503, 529):
+            time.sleep(4 * (attempt + 1))
             continue
-        print("    Gemini vision error", r.status_code, r.text[:160])
+        print("    Anthropic error", r.status_code, r.text[:160])
         return None
     return None
 
@@ -133,7 +150,6 @@ def main():
             print("missing column:", need, "- run Set up / repair tabs first")
             return
 
-    # find rows with a working site that still need a real look
     targets = []
     for i in range(1, len(values)):
         row = values[i]
@@ -146,7 +162,7 @@ def main():
         if (website and not cell("Checked")
                 and cell("Lead type") in SUSPECT
                 and cell("Status") not in SKIP_STATUS):
-            targets.append((i + 1, website))   # i+1 = the sheet row number
+            targets.append((i + 1, website))
 
     print("to verify:", len(targets), "(capping at %d this run)" % MAX_VERIFY)
     targets = targets[:MAX_VERIFY]
@@ -164,9 +180,8 @@ def main():
         for rownum, website in targets:
             png = None
             try:
-                # dom-ready is enough to see the design and far fewer sites time out
                 page.goto(website, wait_until="domcontentloaded")
-                time.sleep(2)                   # let the top of the page paint
+                time.sleep(2)
                 png = page.screenshot(full_page=False)
             except Exception as e:
                 print(" ", website, "- screenshot failed:", str(e)[:80])
@@ -178,7 +193,7 @@ def main():
                 lt, st = "Dated (rebuild)", "Qualified"
                 prob = verdict.get("problem") or "Looks dated - worth a rebuild"
             else:
-                lt, st = "Modern", "Dead"       # Dead = cull it from the active list
+                lt, st = "Modern", "Dead"
                 prob = "Site looks modern - not a lead"
 
             def up(col_name, val):
@@ -190,7 +205,7 @@ def main():
             up("Checked", stamp)
             done += 1
             print("  +", website, "->", lt)
-            time.sleep(1)
+            time.sleep(0.5)
         browser.close()
 
     if updates:

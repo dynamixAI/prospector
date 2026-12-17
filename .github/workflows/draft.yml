@@ -15,7 +15,7 @@ jobs:
         run: pip install -r requirements.txt
       - name: Run drafter
         env:
-          GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
+          ANTHROPIC_KEY: ${{ secrets.ANTHROPIC_KEY }}
           SHEET_ID: ${{ secrets.SHEET_ID }}
           GCP_SA_JSON: ${{ secrets.GCP_SA_JSON }}
         run: python draft.py

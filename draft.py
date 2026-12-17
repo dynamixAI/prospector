@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# DynamixAI drafter
-# For each Qualified lead that has an email, Gemini writes the cold outreach
+# DynamixAI drafter (Claude)
+# For each Qualified lead that has an email, Claude writes the cold outreach
 # email in Pius's style, logs it to the Messages tab, and flips the row to
 # Drafted. A separate "Push to Gmail" step turns these into Gmail drafts.
 # Run:  python3 draft.py
@@ -26,8 +26,8 @@ def setting(env_name, cfg_key, default=None):
     return os.environ.get(env_name) or CFG.get(cfg_key, default)
 
 
-GEMINI_KEY = setting("GEMINI_KEY", "gemini_api_key", "")
-MODEL_DRAFT = setting("GEMINI_MODEL_DRAFT", "gemini_model_draft", "gemini-flash-latest")
+ANTHROPIC_KEY = setting("ANTHROPIC_KEY", "anthropic_key", "")
+MODEL = setting("ANTHROPIC_MODEL", "anthropic_model", "claude-haiku-5-5")
 SHEET_ID = setting("SHEET_ID", "sheet_id", "")
 TAB = setting("SHEET_TAB", "tab_name", "To Contact")
 MSG_TAB = "Messages"
@@ -37,6 +37,12 @@ SA_FILE = os.path.join(HERE, CFG.get("service_account_file", "service-account.js
 SA_JSON = os.environ.get("GCP_SA_JSON", "")
 
 LINK = "dynamixai.co.uk/us/"
+AN_URL = "https://api.anthropic.com/v1/messages"
+AN_HEADERS = {
+    "x-api-key": ANTHROPIC_KEY,
+    "anthropic-version": "2023-06-01",
+    "content-type": "application/json",
+}
 
 
 def sheet_service():
@@ -65,9 +71,47 @@ def write_status(svc, text):
         pass
 
 
-def gemini_draft(info):
-    url = ("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s"
-           % (MODEL_DRAFT, GEMINI_KEY))
+def parse_json(txt):
+    # Claude normally returns clean JSON; this is just a safety net
+    txt = txt.strip()
+    if txt.startswith("```"):
+        txt = txt.strip("`")
+        txt = re.sub(r"^json", "", txt).strip()
+    try:
+        return json.loads(txt)
+    except Exception:
+        m = re.search(r"\{.*\}", txt, re.S)
+        if m:
+            try:
+                return json.loads(m.group(0))
+            except Exception:
+                return None
+    return None
+
+
+def claude(messages, max_tokens):
+    # call Claude; retry on the transient/overload codes; return text or None
+    body = {"model": MODEL, "max_tokens": max_tokens, "messages": messages}
+    for attempt in range(4):
+        try:
+            r = requests.post(AN_URL, headers=AN_HEADERS, json=body, timeout=60)
+        except Exception:
+            time.sleep(3)
+            continue
+        if r.status_code == 200:
+            try:
+                return r.json()["content"][0]["text"]
+            except Exception:
+                return None
+        if r.status_code in (429, 500, 503, 529):
+            time.sleep(4 * (attempt + 1))
+            continue
+        print("    Anthropic error", r.status_code, r.text[:160])
+        return None
+    return None
+
+
+def draft_email(info):
     prompt = (
         "You are writing a short cold outreach email as %s from DynamixAI, a freelance web "
         "designer, to a small local business, to win a website job.\n\n"
@@ -88,33 +132,14 @@ def gemini_draft(info):
         "a dated or no-website case = calm, no rush.\n\n"
         "Business: %s\nTrade: %s\nCity/State: %s\nLead type: %s\n"
         "The website problem: %s\nWebsite: %s\nNotes (may include owner name): %s\n\n"
-        'Reply JSON only: {"subject": "short lower-key subject line", "body": "the full email"}.'
+        'Reply with JSON only, no preamble: {"subject": "short lower-key subject line", '
+        '"body": "the full email"}.'
         % (SIGN_OFF, SIGN_OFF, LINK,
            info["business"], info["trade"], info["area"], info["lead_type"],
            info["problem"], info["website"], info["notes"])
     )
-    body = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.6, "responseMimeType": "application/json"},
-    }
-    for attempt in range(3):
-        try:
-            r = requests.post(url, json=body, timeout=40)
-        except Exception:
-            time.sleep(4)
-            continue
-        if r.status_code == 200:
-            try:
-                txt = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-                return json.loads(txt.strip().strip("`"))
-            except Exception:
-                return None
-        if r.status_code in (429, 503):
-            time.sleep(5 * (attempt + 1))
-            continue
-        print("    Gemini error", r.status_code, r.text[:160])
-        return None
-    return None
+    txt = claude([{"role": "user", "content": prompt}], 900)
+    return parse_json(txt) if txt else None
 
 
 def main():
@@ -128,7 +153,7 @@ def main():
     headers = values[0]
     idx = {h.strip(): i for i, h in enumerate(headers) if h}
     for need in ["Lead ID", "Business", "Email", "Lead type", "Status",
-                 "Problem(s)", "Next action", "Notes"]:
+                 "Problem(s)", "Next action", "Notes", "Checked"]:
         if need not in idx:
             print("missing column:", need)
             return
@@ -139,8 +164,7 @@ def main():
 
     # only draft leads we can stand behind:
     #  - code-verified problems (No site / Broken / Insecure), or
-    #  - a Dated (rebuild) that the vision pass has actually looked at (Checked set).
-    # an un-checked Dated/Refresh is still a text guess, so we never draft it.
+    #  - a Dated (rebuild) the vision pass has actually looked at (Checked set).
     CODE_VERIFIED = {"No site", "Broken", "Insecure"}
     targets = []
     for i in range(1, len(values)):
@@ -174,17 +198,15 @@ def main():
             "notes": cell(row, "Notes"),
             "email": cell(row, "Email"),
         }
-        d = gemini_draft(info)
+        d = draft_email(info)
         if not d or not d.get("body"):
             print(" ", info["business"], "- draft skipped")
             continue
-        subject = d.get("subject", "").strip() or ("A quick idea for " + info["business"])
+        subject = (d.get("subject") or "").strip() or ("A quick idea for " + info["business"])
         bodytext = d["body"].strip()
 
-        # log to Messages (Date sent stays blank until it's actually sent)
         msg_rows.append([info["lead_id"], info["business"], "First", subject, bodytext, ""])
 
-        # flip the lead row to Drafted
         def up(col_name, val):
             row_updates.append({"range": "'%s'!%s%d" % (TAB, col_letter(idx[col_name] + 1), rownum),
                                 "values": [[val]]})
@@ -192,7 +214,7 @@ def main():
         up("Next action", "Review draft + send")
         done += 1
         print("  +", info["business"], "- drafted")
-        time.sleep(1)
+        time.sleep(0.5)
 
     if msg_rows:
         svc.spreadsheets().values().append(
