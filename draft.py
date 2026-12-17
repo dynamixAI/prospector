@@ -27,7 +27,7 @@ def setting(env_name, cfg_key, default=None):
 
 
 GEMINI_KEY = setting("GEMINI_KEY", "gemini_api_key", "")
-MODEL_DRAFT = setting("GEMINI_MODEL_DRAFT", "gemini_model_draft", "gemini-3.8-flash")
+MODEL_DRAFT = setting("GEMINI_MODEL_DRAFT", "gemini_model_draft", "gemini-flash-latest")
 SHEET_ID = setting("SHEET_ID", "sheet_id", "")
 TAB = setting("SHEET_TAB", "tab_name", "To Contact")
 MSG_TAB = "Messages"

@@ -30,7 +30,7 @@ def setting(env_name, cfg_key, default=None):
 
 
 GEMINI_KEY = setting("GEMINI_KEY", "gemini_api_key", "")
-MODEL_VISION = setting("GEMINI_MODEL_VISION", "gemini_model_vision", "gemini-3.8-flash")
+MODEL_VISION = setting("GEMINI_MODEL_VISION", "gemini_model_vision", "gemini-flash-latest")
 SHEET_ID = setting("SHEET_ID", "sheet_id", "")
 TAB = setting("SHEET_TAB", "tab_name", "To Contact")
 MAX_VERIFY = int(setting("MAX_VERIFY", "max_verify", 30))
