@@ -78,11 +78,14 @@ def vision_judge(png_bytes):
            % (MODEL_VISION, GEMINI_KEY))
     prompt = (
         "You are looking at a screenshot of a local small-business website, judging it "
-        "as a lead for a freelance web designer who only rebuilds genuinely outdated sites.\n"
-        "Be strict - most sites are FINE. Only call it dated if it clearly looks old: "
-        "tiny fixed-width layout, table-based, clip-art, dense cramped text, 2000s styling, "
-        "broken images, or obviously not mobile-friendly. A clean top nav, a photo hero and "
-        "readable modern type means NOT dated, even if the site is simple.\n"
+        "as a lead for a freelance web designer who only rebuilds GENUINELY outdated sites.\n"
+        "Be strict - most sites are FINE. Judge the STRUCTURE, not the taste: a clean nav, "
+        "photos, readable type and a normal modern layout means NOT dated, even if the site is "
+        "simple, busy, or uses a bold, rustic or heavily textured background. A busy or themed "
+        "design is still modern when it is built like a current site (Wix/Squarespace-style, "
+        "responsive, with real photos).\n"
+        "Only call it dated if the underlying build is clearly old: tiny fixed-width centred "
+        "layout, table-based, clip-art, Flash, broken images, or plainly not mobile-friendly.\n"
         'Reply with JSON only: {"dated": true or false, "problem": "one short plain sentence '
         'on the main website problem if dated, otherwise an empty string"}.'
     )
@@ -157,12 +160,13 @@ def main():
     with sync_playwright() as p:
         browser = p.chromium.launch()
         page = browser.new_page(viewport={"width": 1280, "height": 900})
-        page.set_default_timeout(25000)
+        page.set_default_timeout(15000)
         for rownum, website in targets:
             png = None
             try:
-                page.goto(website, wait_until="load")
-                time.sleep(1.5)                 # let it settle
+                # dom-ready is enough to see the design and far fewer sites time out
+                page.goto(website, wait_until="domcontentloaded")
+                time.sleep(2)                   # let the top of the page paint
                 png = page.screenshot(full_page=False)
             except Exception as e:
                 print(" ", website, "- screenshot failed:", str(e)[:80])
