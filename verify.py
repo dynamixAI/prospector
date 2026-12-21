@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-# DynamixAI vision verifier (Claude)
-# Re-checks leads that have a working site by actually LOOKING at it - both on a
-# desktop screen and on a phone screen - so "dated" stops being a text-only guess.
-# Judges how the site is BUILT, not the owner's branding. Updates the row in the
-# pipeline Sheet and stamps "Checked" so re-runs resume where they left off.
+# DynamixAI vision verifier (Claude) - INSTRUMENTED build
+# Same logic as before (judge build not brand, desktop + phone screenshot,
+# flag broken sites), but it now prints exactly WHY a site is skipped - the
+# screenshot size, the HTTP status, and the Claude API response - so we can
+# see the real cause instead of a silent "skipped".
 # Run:  python3 verify.py
 
 import os
 import re
+import sys
 import json
 import time
 import base64
@@ -16,6 +17,12 @@ import requests
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
 from playwright.sync_api import sync_playwright
+
+# flush each line straight away so the Action log shows progress, not one dump
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CFG = {}
@@ -109,7 +116,7 @@ def img_block(png_bytes):
 
 def vision_judge(desk_png, mob_png):
     # send the screenshot(s) to Claude; return {dated, problem} or None.
-    # the whole point: judge the BUILD, never the brand.
+    # every failure path now PRINTS its reason so we can see what is wrong.
     prompt = (
         "You are judging a local small-business website as a lead for a freelance "
         "web designer. The designer rebuilds sites that are technically OLD or that "
@@ -147,19 +154,30 @@ def vision_judge(desk_png, mob_png):
     for attempt in range(4):
         try:
             r = requests.post(AN_URL, headers=AN_HEADERS, json=body, timeout=60)
-        except Exception:
+        except Exception as e:
+            print("    vision: request error:", str(e)[:140])
             time.sleep(3)
             continue
         if r.status_code == 200:
             try:
-                return parse_json(r.json()["content"][0]["text"])
-            except Exception:
+                data = r.json()
+                txt = data["content"][0]["text"]
+            except Exception as e:
+                print("    vision: 200 but bad shape:", str(e)[:80],
+                      "| body:", str(r.text)[:200])
                 return None
+            v = parse_json(txt)
+            if v is None:
+                print("    vision: 200 but could not parse JSON from:", txt[:200])
+            return v
         if r.status_code in (429, 500, 503, 529):
+            print("    vision: retryable", r.status_code, "(attempt %d)" % (attempt + 1),
+                  "| body:", r.text[:160])
             time.sleep(4 * (attempt + 1))
             continue
-        print("    Anthropic error", r.status_code, r.text[:160])
+        print("    vision: error", r.status_code, "| body:", r.text[:220])
         return None
+    print("    vision: no good response after 4 attempts")
     return None
 
 
@@ -224,6 +242,8 @@ def main():
             mob = None
             status = None
 
+            print("site:", website)
+
             # desktop load + shot, and grab the HTTP status while we are here
             try:
                 resp = dpage.goto(website, wait_until="domcontentloaded")
@@ -231,7 +251,10 @@ def main():
                 time.sleep(2)
                 desk = dpage.screenshot(full_page=False)
             except Exception as e:
-                print(" ", website, "- desktop shot failed:", str(e)[:80])
+                print("    desktop shot failed:", str(e)[:100])
+
+            print("    shot:", ("ok %d bytes" % len(desk)) if desk else "NONE",
+                  "| http", status)
 
             # a 404 or server error is an objective Broken lead - no vision needed
             if status is not None and (status == 404 or status >= 500):
@@ -240,7 +263,7 @@ def main():
                 up("Problem(s)", "Site returns an error (HTTP %d) - broken or down" % status)
                 up("Checked", stamp)
                 done += 1
-                print("  +", website, "-> Broken (HTTP %d)" % status)
+                print("    -> Broken (HTTP %d)" % status)
                 continue
 
             # phone load + shot (best-effort; fine if it fails)
@@ -250,12 +273,12 @@ def main():
                     time.sleep(1.5)
                     mob = mpage.screenshot(full_page=False)
                 except Exception as e:
-                    print("   ", website, "- phone shot failed:", str(e)[:80])
+                    print("    phone shot failed:", str(e)[:100])
 
             verdict = vision_judge(desk, mob) if desk else None
             if verdict is None:
-                # no screenshot or vision failed: leave it unchecked so a re-run retries
-                print(" ", website, "- skipped (no shot / vision)")
+                # no screenshot or vision failed: leave unchecked so a re-run retries
+                print("    -> skipped (no shot / vision)")
                 continue
 
             if verdict.get("dated"):
@@ -270,7 +293,7 @@ def main():
             up("Problem(s)", prob)
             up("Checked", stamp)
             done += 1
-            print("  +", website, "->", lt)
+            print("    ->", lt)
             time.sleep(0.5)
 
         browser.close()
