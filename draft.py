@@ -89,6 +89,15 @@ def parse_json(txt):
     return None
 
 
+def first_text(data):
+    # the response content is a list of blocks; haiku puts a "thinking" block
+    # first, so return the text of the first block that actually has text.
+    for block in data.get("content", []):
+        if block.get("type") == "text" and block.get("text"):
+            return block["text"]
+    return None
+
+
 def claude(messages, max_tokens):
     # call Claude; retry on the transient/overload codes; return text or None
     body = {"model": MODEL, "max_tokens": max_tokens, "messages": messages}
@@ -100,7 +109,7 @@ def claude(messages, max_tokens):
             continue
         if r.status_code == 200:
             try:
-                return r.json()["content"][0]["text"]
+                return first_text(r.json())
             except Exception:
                 return None
         if r.status_code in (429, 500, 503, 529):
@@ -138,7 +147,8 @@ def draft_email(info):
            info["business"], info["trade"], info["area"], info["lead_type"],
            info["problem"], info["website"], info["notes"])
     )
-    txt = claude([{"role": "user", "content": prompt}], 900)
+    # 1500 so the thinking block never crowds out the JSON answer
+    txt = claude([{"role": "user", "content": prompt}], 1500)
     return parse_json(txt) if txt else None
 
 
