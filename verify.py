@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-# DynamixAI vision verifier (Claude) - INSTRUMENTED build
-# Same logic as before (judge build not brand, desktop + phone screenshot,
-# flag broken sites), but it now prints exactly WHY a site is skipped - the
-# screenshot size, the HTTP status, and the Claude API response - so we can
-# see the real cause instead of a silent "skipped".
+# DynamixAI vision verifier (Claude)
+# Looks at a desktop + phone screenshot of each suspect site and judges the
+# BUILD (not the brand). Writes the verdict back to the pipeline Sheet and
+# stamps "Checked" so re-runs resume where they left off.
+# Note: claude-haiku returns a "thinking" block first, so we scan the response
+# for the first real TEXT block instead of assuming content[0].
 # Run:  python3 verify.py
 
 import os
@@ -107,6 +108,15 @@ def parse_json(txt):
     return None
 
 
+def first_text(data):
+    # the response content is a list of blocks; haiku puts a "thinking" block
+    # first, so return the text of the first block that actually has text.
+    for block in data.get("content", []):
+        if block.get("type") == "text" and block.get("text"):
+            return block["text"]
+    return None
+
+
 def img_block(png_bytes):
     # wrap raw PNG bytes as an Anthropic image content block
     return {"type": "image",
@@ -116,7 +126,6 @@ def img_block(png_bytes):
 
 def vision_judge(desk_png, mob_png):
     # send the screenshot(s) to Claude; return {dated, problem} or None.
-    # every failure path now PRINTS its reason so we can see what is wrong.
     prompt = (
         "You are judging a local small-business website as a lead for a freelance "
         "web designer. The designer rebuilds sites that are technically OLD or that "
@@ -149,7 +158,7 @@ def vision_judge(desk_png, mob_png):
         content.append(img_block(mob_png))
     content.append({"type": "text", "text": prompt})
 
-    body = {"model": MODEL, "max_tokens": 300,
+    body = {"model": MODEL, "max_tokens": 1024,
             "messages": [{"role": "user", "content": content}]}
     for attempt in range(4):
         try:
@@ -161,18 +170,19 @@ def vision_judge(desk_png, mob_png):
         if r.status_code == 200:
             try:
                 data = r.json()
-                txt = data["content"][0]["text"]
             except Exception as e:
-                print("    vision: 200 but bad shape:", str(e)[:80],
-                      "| body:", str(r.text)[:200])
+                print("    vision: 200 but no JSON:", str(e)[:80])
+                return None
+            txt = first_text(data)
+            if txt is None:
+                print("    vision: 200 but no text block | body:", str(r.text)[:160])
                 return None
             v = parse_json(txt)
             if v is None:
                 print("    vision: 200 but could not parse JSON from:", txt[:200])
             return v
         if r.status_code in (429, 500, 503, 529):
-            print("    vision: retryable", r.status_code, "(attempt %d)" % (attempt + 1),
-                  "| body:", r.text[:160])
+            print("    vision: retryable", r.status_code, "(attempt %d)" % (attempt + 1))
             time.sleep(4 * (attempt + 1))
             continue
         print("    vision: error", r.status_code, "| body:", r.text[:220])
