@@ -41,7 +41,9 @@ ANTHROPIC_KEY = setting("ANTHROPIC_KEY", "anthropic_key", "")
 MODEL = setting("ANTHROPIC_MODEL", "anthropic_model", "claude-haiku-5-5")
 SHEET_ID = setting("SHEET_ID", "sheet_id", "")
 TAB = setting("SHEET_TAB", "tab_name", "To Contact")
-MAX_VERIFY = int(setting("MAX_VERIFY", "max_verify", 30))
+# 0 = no cap, do all remaining in one run (resumable, so a timeout just means
+# click again and it picks up the unchecked ones)
+MAX_VERIFY = int(setting("MAX_VERIFY", "max_verify", 0))
 SA_FILE = os.path.join(HERE, CFG.get("service_account_file", "service-account.json"))
 SA_JSON = os.environ.get("GCP_SA_JSON", "")
 
@@ -221,8 +223,11 @@ def main():
                 and cell("Status") not in SKIP_STATUS):
             targets.append((i + 1, website))
 
-    print("to verify:", len(targets), "(capping at %d this run)" % MAX_VERIFY)
-    targets = targets[:MAX_VERIFY]
+    if MAX_VERIFY > 0:
+        print("to verify:", len(targets), "(capping at %d this run)" % MAX_VERIFY)
+        targets = targets[:MAX_VERIFY]
+    else:
+        print("to verify:", len(targets), "(doing all remaining this run)")
     if not targets:
         write_status(svc, "verify: nothing left to check")
         return
