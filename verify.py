@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # DynamixAI vision verifier (Claude)
-# Re-checks leads that have a working site by actually LOOKING at a screenshot
-# (Claude vision), so "dated" stops being a text-only guess. Updates the row in
-# the pipeline Sheet and stamps "Checked" so re-runs resume where they left off.
+# Re-checks leads that have a working site by actually LOOKING at it - both on a
+# desktop screen and on a phone screen - so "dated" stops being a text-only guess.
+# Judges how the site is BUILT, not the owner's branding. Updates the row in the
+# pipeline Sheet and stamps "Checked" so re-runs resume where they left off.
 # Run:  python3 verify.py
 
 import os
@@ -42,6 +43,11 @@ AN_HEADERS = {
     "anthropic-version": "2023-06-01",
     "content-type": "application/json",
 }
+
+# a real iPhone user-agent so sites that switch layout for phones actually do
+MOBILE_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+             "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 "
+             "Mobile/15E148 Safari/604.1")
 
 # lead types whose "dated" call came from text only and needs a real look.
 # No site / Broken / Insecure are code-verified, so they are left alone.
@@ -94,27 +100,50 @@ def parse_json(txt):
     return None
 
 
-def vision_judge(png_bytes):
-    # send the screenshot to Claude; return {dated, problem} or None
+def img_block(png_bytes):
+    # wrap raw PNG bytes as an Anthropic image content block
+    return {"type": "image",
+            "source": {"type": "base64", "media_type": "image/png",
+                       "data": base64.b64encode(png_bytes).decode()}}
+
+
+def vision_judge(desk_png, mob_png):
+    # send the screenshot(s) to Claude; return {dated, problem} or None.
+    # the whole point: judge the BUILD, never the brand.
     prompt = (
-        "You are looking at a screenshot of a local small-business website, judging it "
-        "as a lead for a freelance web designer who only rebuilds GENUINELY outdated sites.\n"
-        "Be strict - most sites are FINE. Judge the STRUCTURE, not the taste: a clean nav, "
-        "photos, readable type and a normal modern layout means NOT dated, even if the site is "
-        "simple, busy, or uses a bold, rustic or heavily textured background. A busy or themed "
-        "design is still modern when it is built like a current site (Wix/Squarespace-style, "
-        "responsive, with real photos).\n"
-        "Only call it dated if the underlying build is clearly old: tiny fixed-width centred "
-        "layout, table-based, clip-art, Flash, broken images, or plainly not mobile-friendly.\n"
-        'Reply with JSON only: {"dated": true or false, "problem": "one short plain sentence '
-        'on the main website problem if dated, otherwise an empty string"}.'
+        "You are judging a local small-business website as a lead for a freelance "
+        "web designer. The designer rebuilds sites that are technically OLD or that "
+        "do not work well on phones. You are shown the site on a desktop screen and, "
+        "usually, the same site on a narrow phone screen.\n\n"
+        "Judge the BUILD, never the brand. IGNORE the owner's taste completely: the "
+        "logo style, a cartoon or clip-art mascot, the colours, and the photos they "
+        "chose are branding decisions, not faults. A site can have a goofy mascot and "
+        "still be a clean modern build - that is NOT a lead.\n\n"
+        "Look only at how the site is CONSTRUCTED:\n"
+        "- Mobile: on the phone screen, does the layout adapt and stay readable, or "
+        "is it a shrunk desktop page, cut off, side-scrolling, or tiny cramped text? "
+        "Not working on a phone is the single strongest reason to call it a lead.\n"
+        "- Build age: fixed-width desktop-only layout, table-based structure, "
+        "bevelled or gradient buttons and bars, visitor counters, stretched or broken "
+        "images, cramped spacing with no clear hierarchy - these mean an old build.\n"
+        "- A site with real responsive behaviour, clean spacing and current layout "
+        "conventions is a modern build and NOT a lead, however plain or busy it looks.\n\n"
+        "When it is genuinely borderline, lean toward calling it a lead: a wrong keep "
+        "only costs a quick glance, a wrong reject loses a customer.\n\n"
+        'Reply with JSON only: {"dated": true or false, "problem": "if dated, one '
+        'short plain sentence naming the build or mobile problem a customer would care '
+        'about - lead with the phone problem when there is one; otherwise an empty '
+        'string"}.'
     )
-    content = [
-        {"type": "image", "source": {"type": "base64", "media_type": "image/png",
-                                     "data": base64.b64encode(png_bytes).decode()}},
-        {"type": "text", "text": prompt},
-    ]
-    body = {"model": MODEL, "max_tokens": 300, "messages": [{"role": "user", "content": content}]}
+
+    content = [{"type": "text", "text": "Desktop screen:"}, img_block(desk_png)]
+    if mob_png:
+        content.append({"type": "text", "text": "Same site on a phone screen:"})
+        content.append(img_block(mob_png))
+    content.append({"type": "text", "text": prompt})
+
+    body = {"model": MODEL, "max_tokens": 300,
+            "messages": [{"role": "user", "content": content}]}
     for attempt in range(4):
         try:
             r = requests.post(AN_URL, headers=AN_HEADERS, json=body, timeout=60)
@@ -175,30 +204,67 @@ def main():
     done = 0
     with sync_playwright() as p:
         browser = p.chromium.launch()
-        page = browser.new_page(viewport={"width": 1280, "height": 900})
-        page.set_default_timeout(15000)
+        # desktop page
+        dpage = browser.new_page(viewport={"width": 1280, "height": 900})
+        dpage.set_default_timeout(15000)
+        # separate phone context - real mobile viewport + user-agent
+        mctx = browser.new_context(viewport={"width": 390, "height": 844},
+                                   user_agent=MOBILE_UA, is_mobile=True)
+        mpage = mctx.new_page()
+        mpage.set_default_timeout(15000)
+
         for rownum, website in targets:
-            png = None
-            try:
-                page.goto(website, wait_until="domcontentloaded")
-                time.sleep(2)
-                png = page.screenshot(full_page=False)
-            except Exception as e:
-                print(" ", website, "- screenshot failed:", str(e)[:80])
-            verdict = vision_judge(png) if png else None
-            if verdict is None:
-                print(" ", website, "- skipped (no screenshot / vision)")
-                continue
-            if verdict.get("dated"):
-                lt, st = "Dated (rebuild)", "Qualified"
-                prob = verdict.get("problem") or "Looks dated - worth a rebuild"
-            else:
-                lt, st = "Modern", "Dead"
-                prob = "Site looks modern - not a lead"
 
             def up(col_name, val):
-                updates.append({"range": "'%s'!%s%d" % (TAB, col_letter(idx[col_name] + 1), rownum),
-                                "values": [[val]]})
+                updates.append({
+                    "range": "'%s'!%s%d" % (TAB, col_letter(idx[col_name] + 1), rownum),
+                    "values": [[val]]})
+
+            desk = None
+            mob = None
+            status = None
+
+            # desktop load + shot, and grab the HTTP status while we are here
+            try:
+                resp = dpage.goto(website, wait_until="domcontentloaded")
+                status = resp.status if resp else None
+                time.sleep(2)
+                desk = dpage.screenshot(full_page=False)
+            except Exception as e:
+                print(" ", website, "- desktop shot failed:", str(e)[:80])
+
+            # a 404 or server error is an objective Broken lead - no vision needed
+            if status is not None and (status == 404 or status >= 500):
+                up("Lead type", "Broken")
+                up("Status", "Qualified")
+                up("Problem(s)", "Site returns an error (HTTP %d) - broken or down" % status)
+                up("Checked", stamp)
+                done += 1
+                print("  +", website, "-> Broken (HTTP %d)" % status)
+                continue
+
+            # phone load + shot (best-effort; fine if it fails)
+            if desk:
+                try:
+                    mpage.goto(website, wait_until="domcontentloaded")
+                    time.sleep(1.5)
+                    mob = mpage.screenshot(full_page=False)
+                except Exception as e:
+                    print("   ", website, "- phone shot failed:", str(e)[:80])
+
+            verdict = vision_judge(desk, mob) if desk else None
+            if verdict is None:
+                # no screenshot or vision failed: leave it unchecked so a re-run retries
+                print(" ", website, "- skipped (no shot / vision)")
+                continue
+
+            if verdict.get("dated"):
+                lt, st = "Dated (rebuild)", "Qualified"
+                prob = verdict.get("problem") or "Old build - worth a rebuild"
+            else:
+                lt, st = "Modern", "Dead"
+                prob = "Modern, mobile-friendly build - not a lead"
+
             up("Lead type", lt)
             up("Status", st)
             up("Problem(s)", prob)
@@ -206,6 +272,7 @@ def main():
             done += 1
             print("  +", website, "->", lt)
             time.sleep(0.5)
+
         browser.close()
 
     if updates:
